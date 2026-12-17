@@ -2,6 +2,7 @@ package ru.BirkaSQ.command.commands;
 
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.incendo.cloud.CommandManager;
 import org.incendo.cloud.parser.standard.StringParser;
@@ -9,6 +10,7 @@ import org.incendo.cloud.suggestion.Suggestion;
 import org.incendo.cloud.suggestion.SuggestionProvider;
 import ru.BirkaSQ.GrimAPI;
 import ru.BirkaSQ.command.BuildableCommand;
+import ru.BirkaSQ.checks.impl.combat.KillAura;
 import ru.BirkaSQ.manager.SuspectTracker.Suspect;
 import ru.BirkaSQ.platform.api.manager.cloud.CloudPlatformCommandArguments;
 import ru.BirkaSQ.platform.api.player.PlatformPlayer;
@@ -70,6 +72,23 @@ public final class ModerationCommands implements BuildableCommand {
             card = card.append(Component.text("\nПоследняя проверка: " + suspect.lastCheck()
                     + " · " + AdminMessageFormatter.formatDate(suspect.lastFlag()), NamedTextColor.GRAY));
         }
+        if (online != null) {
+            KillAura detector = online.checkManager.get(KillAura.class);
+            KillAura.RotationReport report = detector.recentRotation();
+            if (report != null) {
+                var motion = report.motion();
+                Component details = AdminMessageFormatter.designMessage("rotation.details",
+                        "aim", report.aim(), "hitbox", report.hitbox(), "switch", report.switching(),
+                        "speed", decimal(motion.speed(), 1), "acceleration", decimal(motion.acceleration(), 1),
+                        "jerk", decimal(motion.jerk(), 1), "error", decimal(motion.aimError(), 2), "ping", report.ping());
+                if (motion.normalizedStep() >= 0) {
+                    details = details.append(AdminMessageFormatter.designMessage("rotation.normalized",
+                            "steps", decimal(motion.normalizedStep(), 1)));
+                }
+                card = card.append(AdminMessageFormatter.designMessage("rotation.title")
+                        .hoverEvent(HoverEvent.showText(details)));
+            }
+        }
         if (sender.hasPermission("banticheat.history")) {
             card = card.append(button("admin.buttons.history", "История", "/banticheat history player " + player.uuid()));
         }
@@ -83,6 +102,10 @@ public final class ModerationCommands implements BuildableCommand {
             }
         }
         sender.sendMessage(card);
+    }
+
+    private static String decimal(double number, int places) {
+        return String.format(Locale.ROOT, "%." + places + "f", number);
     }
 
     private static Component button(String key, String label, String command) {

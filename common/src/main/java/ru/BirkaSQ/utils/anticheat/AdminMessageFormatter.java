@@ -60,6 +60,10 @@ public final class AdminMessageFormatter {
         return formatLegacy(setting("design." + key, fallback instanceof String value ? value : ""), values);
     }
 
+    public static Component designMessage(String key, Object... values) {
+        return message("design." + key, designTemplate(key), values);
+    }
+
     public static String designTemplate(String key) {
         Object fallback = DesignDefaults.get(key);
         return setting("design." + key, fallback instanceof String value ? value : "");

@@ -9,10 +9,13 @@ final class CombatGeometry {
     static Outcome classify(double nearest, double firstIntersection, double reach, int rays) {
         if (rays == 0 || !Double.isFinite(nearest) || !Double.isFinite(reach) || reach <= 0
                 || Double.isNaN(firstIntersection)) return Outcome.UNKNOWN;
-        if (nearest > reach + EPSILON) return Outcome.REACH;
+        if (!isInReach(nearest, reach)) return Outcome.REACH;
         if (firstIntersection == Double.POSITIVE_INFINITY) return Outcome.HITBOX;
-        if (firstIntersection > reach + EPSILON) return Outcome.REACH;
-        return Outcome.OPEN;
+        return isInReach(firstIntersection, reach) ? Outcome.OPEN : Outcome.REACH;
+    }
+
+    static boolean isInReach(double distance, double reach) {
+        return Double.isFinite(distance) && distance >= 0 && distance <= reach + EPSILON;
     }
 
     /** A perspective cone through a rectangular face is convex. Every corner must be strictly inside it. */

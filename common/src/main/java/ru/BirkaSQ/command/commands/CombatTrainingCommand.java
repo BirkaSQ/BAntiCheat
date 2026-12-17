@@ -24,8 +24,8 @@ public final class CombatTrainingCommand implements BuildableCommand {
         manager.command(root(manager).handler(ctx -> reply(ctx.sender(),
                 "/bac train mark <игрок> <cheat|clean> [причина]\n"
                         + "/bac train status [игрок] · /bac train stop <игрок>\n"
-                        + "/bac train calibrate · /bac train apply <версия> · /bac train rollback\n"
-                        + "/bac train discard <запись>")));
+                        + "/bac train calibrate · /bac train models · /bac train apply <версия> · /bac train rollback\n"
+                        + "/bac train restore · /bac train discard <запись>")));
         manager.command(root(manager).literal("mark")
                 .required("player", StringParser.stringParser(), online)
                 .required("label", StringParser.stringParser(),
@@ -39,9 +39,11 @@ public final class CombatTrainingCommand implements BuildableCommand {
                 .handler(ctx -> withPlayerId(ctx, "player", id -> training().finish(id, response(ctx)))));
         manager.command(root(manager).literal("discard").required("capture", StringParser.stringParser())
                 .handler(ctx -> withUuid(ctx, "capture", id -> training().discard(id, response(ctx)))));
+        manager.command(root(manager).literal("models").handler(ctx -> training().models(response(ctx))));
         manager.command(root(manager).literal("calibrate").handler(ctx -> training().calibrate(response(ctx))));
         manager.command(root(manager).literal("apply").required("version", StringParser.stringParser())
                 .handler(ctx -> withUuid(ctx, "version", id -> training().apply(id, response(ctx)))));
+        manager.command(root(manager).literal("restore").handler(ctx -> training().restorePrevious(response(ctx))));
         manager.command(root(manager).literal("rollback").handler(ctx -> training().rollback(response(ctx))));
     }
 

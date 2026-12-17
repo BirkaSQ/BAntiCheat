@@ -15,6 +15,8 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -29,11 +31,18 @@ public final class CombatTraining {
     private volatile Profile profile = Profile.DEFAULT;
     private volatile boolean enabled;
     private volatile ScheduledExecutorService worker;
+    private ExecutorService trainer;
+    private final AtomicBoolean calibrating = new AtomicBoolean();
     private CombatTrainingStore store;
 
     public void start(Path directory) {
         var executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread thread = new Thread(r, "BAntiCheat-training");
+            thread.setDaemon(true);
+            return thread;
+        });
+        trainer = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "BAntiCheat-calibration");
             thread.setDaemon(true);
             return thread;
         });
@@ -56,6 +65,7 @@ public final class CombatTraining {
             enabled = false;
             for (var entry : recordings.entrySet()) finish(entry.getKey());
             worker = null;
+            trainer.shutdownNow();
         }
         executor.shutdown();
         try {
@@ -131,8 +141,37 @@ public final class CombatTraining {
         });
     }
 
-    public void calibrate(Consumer<String> result) {
-        submit(result, () -> store.calibrate());
+    public void models(Consumer<String> result) {
+        submit(result, () -> store.describeModels());
+    }
+
+    public synchronized void calibrate(Consumer<String> result) {
+        if (!calibrating.compareAndSet(false, true)) {
+            result.accept("Калибровка уже выполняется.");
+            return;
+        }
+        CombatTrainingStore target = store;
+        ExecutorService calculation = trainer;
+        Consumer<String> finish = message -> {
+            calibrating.set(false);
+            result.accept(message);
+        };
+
+        // Read a consistent dataset on the storage worker, then release it while fitting thresholds.
+        submit(message -> { if (message != null) finish.accept(message); }, () -> {
+            var job = target.prepareCalibration();
+            calculation.execute(() -> {
+                try {
+                    var fitted = job.fit();
+                    submit(finish, () -> store == target
+                            ? target.finishCalibration(job, fitted) : "Калибровка завершилась после перезапуска.");
+                } catch (RuntimeException e) {
+                    LogUtil.error("Combat calibration failed", e);
+                    finish.accept("Калибровка не завершилась. Подробности в консоли.");
+                }
+            });
+            return null;
+        });
     }
 
     public void apply(UUID version, Consumer<String> result) {
@@ -141,6 +180,15 @@ public final class CombatTraining {
             if (applied == null) return "Кандидат " + version + " недоступен. Запустите новую калибровку.";
             profile = applied;
             return "Пороги " + version + " активированы.";
+        });
+    }
+
+    public void restorePrevious(Consumer<String> result) {
+        submit(result, () -> {
+            Profile restored = store.restorePrevious();
+            if (restored == null) return "Предыдущей проверенной версии нет.";
+            profile = restored;
+            return "Предыдущие проверенные пороги восстановлены.";
         });
     }
 

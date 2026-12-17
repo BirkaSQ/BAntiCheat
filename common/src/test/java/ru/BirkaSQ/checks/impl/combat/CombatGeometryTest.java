@@ -19,6 +19,18 @@ class CombatGeometryTest {
     }
 
     @Test
+    void wallPathsAndHitClassificationShareTheReachBoundary() {
+        double reach = 3;
+        double marginalHit = reach + CombatGeometry.EPSILON * 0.5;
+        double outOfRange = reach + CombatGeometry.EPSILON * 2;
+        assertTrue(CombatGeometry.isInReach(marginalHit, reach));
+        assertEquals(CombatGeometry.Outcome.OPEN, CombatGeometry.classify(2.8, marginalHit, reach, 1));
+        assertFalse(CombatGeometry.isInReach(outOfRange, reach));
+        assertEquals(CombatGeometry.Outcome.REACH, CombatGeometry.classify(2.8, outOfRange, reach, 1));
+        assertFalse(CombatGeometry.isInReach(Double.POSITIVE_INFINITY, reach));
+    }
+
+    @Test
     void aFullFaceMustContainEveryProjectedCornerBeforeTheTarget() {
         double[] eye = {0, 0.5, 0.5};
         double[] targetMin = {2, 0.25, 0.25};

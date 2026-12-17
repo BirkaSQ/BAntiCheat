@@ -94,7 +94,7 @@ class CombatTrainingTest {
         CombatTrainingStore store = new CombatTrainingStore(directory);
         for (Capture capture : captures) store.save(capture);
 
-        var match = Pattern.compile("Кандидат ([a-f0-9-]+)").matcher(store.calibrate());
+        var match = Pattern.compile("Кандидат ([a-f0-9-]+)").matcher(calibrate(store));
         assertTrue(match.find());
         UUID version = UUID.fromString(match.group(1));
         assertEquals(Profile.DEFAULT, store.activeProfile());
@@ -109,6 +109,89 @@ class CombatTrainingTest {
         assertEquals(Profile.DEFAULT, new CombatTrainingStore(directory).activeProfile());
         assertNull(restarted.apply(version));
         assertTrue(restarted.summary(captures.get(0).player()).contains("0/0"));
+    }
+
+    @Test
+    void rotationTelemetryWrapsYawAndResetsAfterLag() {
+        RotationTelemetry telemetry = new RotationTelemetry();
+        long tick = TimeUnit.MILLISECONDS.toNanos(50);
+        assertNull(telemetry.update(0, 179, 0));
+        assertNull(telemetry.update(tick, -179, 0));
+        assertNull(telemetry.update(2 * tick, -177, 0));
+        var update = telemetry.update(3 * tick, -175, 0);
+        assertNotNull(update);
+        assertEquals(40, update.speed(), 1e-8);
+        assertEquals(0, update.acceleration(), 1e-8);
+        assertNull(telemetry.update(20 * tick, -160, 0));
+    }
+
+    @Test
+    void learnsRotationThresholdWithGroupedHoldoutAndPersistsMetrics() throws Exception {
+        var store = new CombatTrainingStore(directory);
+        for (int i = 0; i < 50; i++) {
+            boolean cheat = i >= 25;
+            Sample base = sample(CombatWindow.AIM, CombatWindow.HITBOX);
+            Sample enriched = new Sample(base.masks(), base.durationMs(), base.averagePing(), base.averageTurn(),
+                    base.protocol(), new RotationTelemetry.Summary(cheat ? 80 : 10, 10, 10, 3, 10));
+            Example pair = new Example(enriched, enriched);
+            store.save(new Capture(new UUID(1, i), new UUID(0, i), new UUID(0, 500), "Player" + i,
+                    cheat, "", System.currentTimeMillis(), List.of(pair, pair, pair, pair)));
+        }
+        String report = calibrate(store);
+        var match = Pattern.compile("Кандидат ([a-f0-9-]+)").matcher(report);
+        assertTrue(match.find(), report);
+        CombatTrainingStore restarted = new CombatTrainingStore(directory);
+        assertTrue(restarted.describeModels().contains("precision 100.0%"));
+        Profile applied = restarted.apply(UUID.fromString(match.group(1)));
+        assertNotNull(applied.motionGate());
+        assertEquals(CombatWindow.Feature.SPEED, applied.motionGate().feature());
+        restarted.rollback();
+        assertEquals(Profile.DEFAULT, restarted.activeProfile());
+        assertEquals(applied, new CombatTrainingStore(directory).restorePrevious());
+        restarted.rollback();
+        assertTrue(restarted.discard(new UUID(1, 0)).contains("Предыдущая версия аннулирована"));
+        assertNull(restarted.restorePrevious());
+    }
+
+    @Test
+    void stillLoadsLegacyModelFile() throws Exception {
+        var model = new UUID(9, 7);
+        try (var out = new java.io.DataOutputStream(java.nio.file.Files.newOutputStream(directory.resolve("model.bin")))) {
+            out.writeInt(0x42414D31);
+            out.writeBoolean(true);
+            out.writeLong(model.getMostSignificantBits());
+            out.writeLong(model.getLeastSignificantBits());
+            out.writeByte(2);
+            out.writeByte(1);
+            out.writeByte(1);
+            out.writeInt(1);
+            out.writeLong(0);
+            out.writeLong(42);
+            out.writeBoolean(false);
+        }
+        var store = new CombatTrainingStore(directory);
+        assertEquals(new Profile(2, 1, 1), store.activeProfile());
+        assertTrue(store.describeModels().contains("Метрики этой версии не сохранены"));
+        store.rollback();
+        assertEquals(new Profile(2, 1, 1), store.restorePrevious());
+    }
+
+    @Test
+    void discardingADatasetEntryInvalidatesInFlightCalibration() throws Exception {
+        var store = new CombatTrainingStore(directory);
+        var captures = dataset();
+        for (Capture capture : captures) store.save(capture);
+        var job = store.prepareCalibration();
+        var result = job.fit();
+        assertNotNull(result.profile());
+        store.discard(captures.get(0).id());
+        assertTrue(store.finishCalibration(job, result).contains("разметка изменились"));
+        assertTrue(store.describeModels().contains("Кандидат — нет"));
+    }
+
+    private static String calibrate(CombatTrainingStore store) throws Exception {
+        var job = store.prepareCalibration();
+        return store.finishCalibration(job, job.fit());
     }
 
     private static List<Capture> dataset() {

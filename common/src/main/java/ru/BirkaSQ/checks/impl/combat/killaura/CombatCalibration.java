@@ -1,11 +1,14 @@
 package ru.BirkaSQ.checks.impl.combat.killaura;
 
+import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Feature;
+import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.MotionGate;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Profile;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Sample;
 
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
@@ -26,7 +29,15 @@ final class CombatCalibration {
         }
 
         String summary() {
-            return "ложные сигналы " + falsePositives + "/" + clean + ", выявлено " + detected + "/" + cheat;
+            return String.format(Locale.ROOT,
+                    "ложные сигналы %d/%d (FPR %s), выявлено %d/%d (recall %s), precision %s, F1 %s",
+                    falsePositives, clean, percent(falsePositives, clean), detected, cheat,
+                    percent(detected, cheat), percent(detected, detected + falsePositives),
+                    percent(2L * detected, (long) detected + falsePositives + cheat));
+        }
+
+        private static String percent(long numerator, long denominator) {
+            return denominator == 0 ? "—" : String.format(Locale.ROOT, "%.1f%%", 100.0 * numerator / denominator);
         }
     }
 
@@ -77,6 +88,25 @@ final class CombatCalibration {
                 }
             }
         }
+        // The outer holdout is read once after choosing a candidate on training data.
+        if (motionCoverage(training)) {
+            Profile base = bestProfile == null ? active : bestProfile;
+            for (Feature feature : Feature.values()) {
+                double[] cuts = trainingCuts(training, feature);
+                for (double cut : cuts) {
+                    for (boolean above : new boolean[]{true, false}) {
+                        Profile proposal = new Profile(base.aim(), base.hitbox(), base.switching(),
+                                new MotionGate(feature, above, cut));
+                        Metrics metrics = measure(training, proposal);
+                        if (metrics.improves(trainBaseline) && (metrics.falsePositives < best.falsePositives
+                                || metrics.falsePositives == best.falsePositives && metrics.detected > best.detected)) {
+                            best = metrics;
+                            bestProfile = proposal;
+                        }
+                    }
+                }
+            }
+        }
         if (bestProfile == null) {
             return new Result(null, testBaseline, null, Set.of(), "На обучающей выборке улучшений нет.");
         }
@@ -84,10 +114,41 @@ final class CombatCalibration {
         Metrics test = measure(holdout, bestProfile);
         String comparison = "Контрольная выборка: текущие пороги — " + testBaseline.summary()
                 + "; кандидат — " + test.summary() + ".";
+        if (bestProfile.motionGate() != null && !motionCoverage(holdout)) {
+            return new Result(null, testBaseline, test, Set.of(), comparison
+                    + " Кандидат отклонён: мало записей с данными поворота в контрольной выборке.");
+        }
         if (!test.improves(testBaseline)) {
             return new Result(null, testBaseline, test, Set.of(), comparison + " Кандидат отклонён.");
         }
         return new Result(bestProfile, testBaseline, test, Set.copyOf(used), comparison);
+    }
+
+    private static boolean motionCoverage(List<Capture> captures) {
+        int clean = 0, cheat = 0;
+        Set<UUID> cleanPlayers = new HashSet<>();
+        Set<UUID> cheatPlayers = new HashSet<>();
+        for (Capture capture : captures) {
+            for (Example example : capture.examples()) {
+                if (example.first().motion() == null || example.second().motion() == null) continue;
+                if (capture.cheat()) {
+                    cheat++;
+                    cheatPlayers.add(capture.player());
+                } else {
+                    clean++;
+                    cleanPlayers.add(capture.player());
+                }
+            }
+        }
+        return clean >= 20 && cheat >= 20 && cleanPlayers.size() >= 4 && cheatPlayers.size() >= 4;
+    }
+
+    private static double[] trainingCuts(List<Capture> captures, Feature feature) {
+        double[] values = captures.stream().flatMap(capture -> capture.examples().stream())
+                .flatMap(example -> java.util.stream.Stream.of(example.first().motion(), example.second().motion()))
+                .filter(java.util.Objects::nonNull).mapToDouble(feature::value).sorted().toArray();
+        return java.util.stream.IntStream.of(20, 40, 60, 80).mapToDouble(q -> values[q * (values.length - 1) / 100])
+                .distinct().toArray();
     }
 
     private static Metrics measure(List<Capture> captures, Profile profile) {

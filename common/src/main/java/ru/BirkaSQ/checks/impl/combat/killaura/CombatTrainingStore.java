@@ -2,6 +2,9 @@ package ru.BirkaSQ.checks.impl.combat.killaura;
 
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatCalibration.Capture;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatCalibration.Example;
+import ru.BirkaSQ.checks.impl.combat.killaura.CombatCalibration.Metrics;
+import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Feature;
+import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.MotionGate;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Profile;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Sample;
 
@@ -23,8 +26,10 @@ import java.util.UUID;
 
 /** Versioned binary files. All calls are serialized by the training worker. */
 final class CombatTrainingStore {
-    private static final int CAPTURE_MAGIC = 0x42414331;
-    private static final int STATE_MAGIC = 0x42414D31;
+    private static final int CAPTURE_V1 = 0x42414331;
+    private static final int CAPTURE_MAGIC = 0x42414332;
+    private static final int STATE_V1 = 0x42414D31;
+    private static final int STATE_MAGIC = 0x42414D32;
     private static final int MAX_CAPTURES = 2048;
     private static final int MAX_CALIBRATION_EXAMPLES = 100_000;
     static final int MAX_EXAMPLES = 1024;
@@ -34,6 +39,7 @@ final class CombatTrainingStore {
     private final Path directory;
     private final Path modelFile;
     private long nextPruneAt;
+    private long modelRevision;
 
     CombatTrainingStore(Path directory) {
         this.directory = directory;
@@ -46,7 +52,7 @@ final class CombatTrainingStore {
         List<Path> paths = paths();
         long bytes = Files.exists(modelFile) ? Files.size(modelFile) : 0;
         for (Path path : paths) bytes += Files.size(path);
-        if (paths.size() >= MAX_CAPTURES || bytes + 128 * 1024L + examples.size() * 64L > MAX_BYTES) {
+        if (paths.size() >= MAX_CAPTURES || bytes + 128 * 1024L + examples.size() * 146L > MAX_BYTES) {
             throw new IOException("Combat training storage is full");
         }
 
@@ -90,7 +96,7 @@ final class CombatTrainingStore {
                 + ". Кандидат: " + candidate + "." + (recent.isEmpty() ? "" : "\n" + String.join("\n", recent));
     }
 
-    String calibrate() throws IOException {
+    CalibrationJob prepareCalibration() throws IOException {
         prune();
         State state = readState();
         List<Capture> captures = new ArrayList<>();
@@ -104,14 +110,54 @@ final class CombatTrainingStore {
             examples += capture.examples().size();
         }
 
-        CombatCalibration.Result result = CombatCalibration.fit(captures, rules(state.active));
+        return new CalibrationJob(List.copyOf(captures), rules(state.active), modelRevision);
+    }
+
+    String finishCalibration(CalibrationJob job, CombatCalibration.Result result) throws IOException {
+        if (job.revision != modelRevision) {
+            return "Пороги или разметка изменились во время калибровки. Запустите её ещё раз.";
+        }
+        State state = readState();
         if (result.profile() == null) {
-            if (state.candidate != null) saveState(new State(state.active, null));
+            if (state.candidate != null) saveState(new State(state.active, null, state.previous));
             return result.message();
         }
-        Model candidate = new Model(UUID.randomUUID(), result.profile(), result.captures());
-        saveState(new State(state.active, candidate));
+        Set<UUID> provenance = new HashSet<>(result.captures());
+        if (state.active != null) provenance.addAll(state.active.captures);
+        if (provenance.size() > MAX_CAPTURES) {
+            return "Набор версий слишком велик для отслеживания происхождения. Верните заводские пороги перед калибровкой.";
+        }
+        Model candidate = new Model(UUID.randomUUID(), result.profile(), Set.copyOf(provenance),
+                System.currentTimeMillis(), result.baseline(), result.candidate());
+        saveState(new State(state.active, candidate, state.previous));
         return result.message() + "\nКандидат " + candidate.id + ". Для применения: /bac train apply " + candidate.id;
+    }
+
+    record CalibrationJob(List<Capture> captures, Profile active, long revision) {
+        CombatCalibration.Result fit() {
+            return CombatCalibration.fit(captures, active);
+        }
+    }
+
+    String describeModels() throws IOException {
+        State state = readState();
+        return describe("Активная версия", state.active, "заводские пороги") + "\n"
+                + describe("Кандидат", state.candidate, "нет") + "\n"
+                + describe("Предыдущая версия", state.previous, "нет");
+    }
+
+    private static String describe(String label, Model model, String absent) {
+        if (model == null) return label + " — " + absent + ".";
+        Profile profile = model.profile;
+        var gate = profile.motionGate();
+        String thresholds = "Aim=" + profile.aim() + ", Hitboxes=" + profile.hitbox() + ", Switch=" + profile.switching();
+        if (gate != null) thresholds += String.format(java.util.Locale.ROOT, ", %s %s %.3f",
+                gate.feature(), gate.above() ? "≥" : "≤", gate.threshold());
+        String metrics = model.metrics == null ? "Метрики этой версии не сохранены." :
+                "Контрольная выборка: до — " + model.baseline.summary() + "; после — " + model.metrics.summary() + ".";
+        return label + " — " + model.id + " (" + thresholds + "), записей: " + model.captures.size()
+                + (model.createdAt == 0 ? "" : ", создана " + java.time.Instant.ofEpochMilli(model.createdAt))
+                + ".\n" + metrics;
     }
 
     Profile activeProfile() throws IOException {
@@ -123,30 +169,42 @@ final class CombatTrainingStore {
         if (state.candidate == null || !state.candidate.id.equals(id)) {
             return null;
         }
-        saveState(new State(state.candidate, null));
+        saveState(new State(state.candidate, null, state.active));
         return state.candidate.profile;
     }
 
     void rollback() throws IOException {
-        saveState(new State(null, null));
+        State state = readState();
+        saveState(new State(null, null, state.active == null ? state.previous : state.active));
+    }
+
+    Profile restorePrevious() throws IOException {
+        State state = readState();
+        if (state.previous == null) return null;
+        saveState(new State(state.previous, null, state.active));
+        return state.previous.profile;
     }
 
     String discard(UUID id) throws IOException {
         State state = readState();
         boolean discardActive = includes(state.active, id);
         boolean discardCandidate = includes(state.candidate, id);
+        boolean discardPrevious = includes(state.previous, id);
         Path file = path(id);
-        if (!Files.exists(file) && !discardActive && !discardCandidate) return "Запись " + id + " не найдена.";
+        if (!Files.exists(file) && !discardActive && !discardCandidate && !discardPrevious) return "Запись " + id + " не найдена.";
         Path tombstone = tombstone(id);
         if (Files.exists(file)) Files.move(file, tombstone, StandardCopyOption.ATOMIC_MOVE);
         else writeAtomically(tombstone, out -> {});
-        if (discardActive || discardCandidate) {
+        modelRevision++;
+        if (discardActive || discardCandidate || discardPrevious) {
             saveState(new State(discardActive ? null : state.active,
-                    discardActive || discardCandidate ? null : state.candidate));
+                    discardActive || discardCandidate ? null : state.candidate,
+                    discardPrevious ? null : state.previous));
         }
         Files.deleteIfExists(tombstone);
         return "Запись " + id + " исключена." + (discardActive ? " Восстановлены заводские пороги."
-                : discardCandidate ? " Кандидат аннулирован." : "");
+                : discardCandidate ? " Кандидат аннулирован." : "")
+                + (discardPrevious ? " Предыдущая версия аннулирована." : "");
     }
 
     private static boolean includes(Model model, UUID id) {
@@ -190,13 +248,16 @@ final class CombatTrainingStore {
         try (DataInputStream in = input(path)) {
             Header header = header(path, in);
             List<Example> examples = new ArrayList<>(header.examples);
-            for (int i = 0; i < header.examples; i++) examples.add(new Example(sample(in), sample(in)));
+            for (int i = 0; i < header.examples; i++) examples.add(new Example(sample(in, header.enriched), sample(in, header.enriched)));
             return new Capture(header.id, header.player, header.moderator, header.name, header.cheat, header.reason, header.started, examples);
         }
     }
 
     private static Header header(Path path, DataInputStream in) throws IOException {
-        if (in.readInt() != CAPTURE_MAGIC) throw new IOException("Unsupported capture format " + path.getFileName());
+        int format = in.readInt();
+        if (format != CAPTURE_MAGIC && format != CAPTURE_V1) {
+            throw new IOException("Unsupported capture format " + path.getFileName());
+        }
         UUID id = uuid(in);
         UUID player = uuid(in);
         UUID moderator = uuid(in);
@@ -209,17 +270,20 @@ final class CombatTrainingStore {
                 || !path.getFileName().toString().equals(id + EXTENSION)) {
             throw new IOException("Invalid capture " + path.getFileName());
         }
-        return new Header(id, player, moderator, cheat, started, name, reason, examples);
+        return new Header(id, player, moderator, cheat, started, name, reason, examples, format == CAPTURE_MAGIC);
     }
 
     private State readState() throws IOException {
-        if (!Files.exists(modelFile)) return new State(null, null);
+        if (!Files.exists(modelFile)) return new State(null, null, null);
         try (DataInputStream in = input(modelFile)) {
-            if (in.readInt() != STATE_MAGIC) throw new IOException("Unsupported calibration format");
-            Model active = model(in);
-            Model candidate = model(in);
-            if (wasDiscarded(active)) return new State(null, null);
-            return new State(active, wasDiscarded(candidate) ? null : candidate);
+            int format = in.readInt();
+            if (format != STATE_MAGIC && format != STATE_V1) throw new IOException("Unsupported calibration format");
+            Model active = model(in, format == STATE_MAGIC);
+            Model candidate = model(in, format == STATE_MAGIC);
+            Model previous = format == STATE_MAGIC ? model(in, true) : null;
+            boolean invalidActive = wasDiscarded(active);
+            return new State(invalidActive ? null : active, invalidActive || wasDiscarded(candidate) ? null : candidate,
+                    wasDiscarded(previous) ? null : previous);
         }
     }
 
@@ -240,10 +304,12 @@ final class CombatTrainingStore {
             out.writeInt(STATE_MAGIC);
             model(out, state.active);
             model(out, state.candidate);
+            model(out, state.previous);
         });
+        modelRevision++;
     }
 
-    private static Model model(DataInputStream in) throws IOException {
+    private static Model model(DataInputStream in, boolean enriched) throws IOException {
         if (!in.readBoolean()) return null;
         UUID id = uuid(in);
         Profile profile = new Profile(in.readUnsignedByte(), in.readUnsignedByte(), in.readUnsignedByte());
@@ -251,7 +317,24 @@ final class CombatTrainingStore {
         if (count < 1 || count > MAX_CAPTURES) throw new IOException("Invalid calibration provenance");
         Set<UUID> captures = new HashSet<>();
         for (int i = 0; i < count; i++) captures.add(uuid(in));
-        return new Model(id, profile, captures);
+        if (!enriched) return new Model(id, profile, captures, 0, null, null);
+        if (in.readBoolean()) {
+            Feature feature;
+            try {
+                feature = Feature.valueOf(in.readUTF());
+            } catch (IllegalArgumentException ex) {
+                throw new IOException("Unknown rotation feature", ex);
+            }
+            profile = new Profile(profile.aim(), profile.hitbox(), profile.switching(),
+                    new MotionGate(feature, in.readBoolean(), in.readDouble()));
+        }
+        long createdAt = in.readLong();
+        Metrics baseline = null, result = null;
+        if (in.readBoolean()) {
+            baseline = readMetrics(in);
+            result = readMetrics(in);
+        }
+        return new Model(id, profile, captures, createdAt, baseline, result);
     }
 
     private static void model(DataOutputStream out, Model model) throws IOException {
@@ -263,6 +346,30 @@ final class CombatTrainingStore {
         out.writeByte(model.profile.switching());
         out.writeInt(model.captures.size());
         for (UUID id : model.captures) uuid(out, id);
+        var gate = model.profile.motionGate();
+        out.writeBoolean(gate != null);
+        if (gate != null) {
+            out.writeUTF(gate.feature().name());
+            out.writeBoolean(gate.above());
+            out.writeDouble(gate.threshold());
+        }
+        out.writeLong(model.createdAt);
+        out.writeBoolean(model.metrics != null);
+        if (model.metrics != null) {
+            writeMetrics(out, model.baseline);
+            writeMetrics(out, model.metrics);
+        }
+    }
+
+    private static Metrics readMetrics(DataInputStream in) throws IOException {
+        return new Metrics(in.readInt(), in.readInt(), in.readInt(), in.readInt());
+    }
+
+    private static void writeMetrics(DataOutputStream out, Metrics metrics) throws IOException {
+        out.writeInt(metrics.clean());
+        out.writeInt(metrics.cheat());
+        out.writeInt(metrics.falsePositives());
+        out.writeInt(metrics.detected());
     }
 
     private static Profile rules(Model model) {
@@ -275,10 +382,27 @@ final class CombatTrainingStore {
         out.writeInt(sample.averagePing());
         out.writeDouble(sample.averageTurn());
         out.writeInt(sample.protocol());
+        var motion = sample.motion();
+        out.writeBoolean(motion != null);
+        if (motion != null) {
+            out.writeDouble(motion.speed());
+            out.writeDouble(motion.acceleration());
+            out.writeDouble(motion.jerk());
+            out.writeDouble(motion.aimError());
+            out.writeDouble(motion.normalizedStep());
+        }
     }
 
-    private static Sample sample(DataInputStream in) throws IOException {
-        return new Sample(in.readLong(), in.readLong(), in.readInt(), in.readDouble(), in.readInt());
+    private static Sample sample(DataInputStream in, boolean enriched) throws IOException {
+        long masks = in.readLong();
+        long duration = in.readLong();
+        int ping = in.readInt();
+        double turn = in.readDouble();
+        int protocol = in.readInt();
+        RotationTelemetry.Summary motion = enriched && in.readBoolean()
+                ? new RotationTelemetry.Summary(in.readDouble(), in.readDouble(), in.readDouble(), in.readDouble(), in.readDouble())
+                : null;
+        return new Sample(masks, duration, ping, turn, protocol, motion);
     }
 
     private static void uuid(DataOutputStream out, UUID uuid) throws IOException {
@@ -311,7 +435,8 @@ final class CombatTrainingStore {
         void write(DataOutputStream out) throws IOException;
     }
 
-    private record Header(UUID id, UUID player, UUID moderator, boolean cheat, long started, String name, String reason, int examples) {}
-    private record Model(UUID id, Profile profile, Set<UUID> captures) {}
-    private record State(Model active, Model candidate) {}
+    private record Header(UUID id, UUID player, UUID moderator, boolean cheat, long started, String name, String reason, int examples, boolean enriched) {}
+    private record Model(UUID id, Profile profile, Set<UUID> captures, long createdAt,
+                         Metrics baseline, Metrics metrics) {}
+    private record State(Model active, Model candidate, Model previous) {}
 }

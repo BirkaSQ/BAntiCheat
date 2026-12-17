@@ -11,6 +11,7 @@ import ru.BirkaSQ.checks.CheckData;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatEvidence;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatTraining;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow;
+import ru.BirkaSQ.checks.impl.combat.killaura.RotationTelemetry;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Profile;
 import ru.BirkaSQ.checks.impl.combat.killaura.CombatWindow.Sample;
 import ru.BirkaSQ.checks.type.PacketReceiveListener;
@@ -35,10 +36,12 @@ public final class KillAura extends Check implements PacketReceiveListener {
     private final CombatTraining training = GrimAPI.INSTANCE.getCombatTraining();
     private final List<Attack> attacks = new ArrayList<>(MAX_TICK_ATTACKS);
     private final List<Resolved> awaitingNextLook = new ArrayList<>(MAX_TICK_ATTACKS);
+    private final RotationTelemetry rotation = new RotationTelemetry();
     private final Lane detection = new Lane();
     private final Lane recording = new Lane();
     private CombatTraining.Recording recordedSession;
     private Profile lastProfile = Profile.DEFAULT;
+    private volatile RotationReport latestRotation;
 
     private boolean configured;
     private boolean reliableTick;
@@ -113,9 +116,10 @@ public final class KillAura extends Check implements PacketReceiveListener {
         boolean confirmed = reliableTick && !cancelled && !overflowed && gap >= MIN_TICK_GAP && gap <= MAX_TICK_GAP;
         Vector3dm currentLook = ReachUtils.getLook(player, player.yaw, player.pitch);
         if (confirmed) {
+            RotationTelemetry.Update motion = rotation.update(now, player.yaw, player.pitch);
             for (Resolved attack : awaitingNextLook) accept(attack, currentLook, detecting, now);
             awaitingNextLook.clear();
-            resolveTick(currentLook);
+            resolveTick(currentLook, motion);
         } else {
             reset();
         }
@@ -126,7 +130,7 @@ public final class KillAura extends Check implements PacketReceiveListener {
         reliableTick = !cancelled;
     }
 
-    private void resolveTick(Vector3dm currentLook) {
+    private void resolveTick(Vector3dm currentLook, RotationTelemetry.Update motion) {
         Vector3dm priorBearing = null;
         Reach reach = player.checkManager.get(Reach.class);
         int protocol = player.getClientVersion().getProtocolVersion();
@@ -142,7 +146,7 @@ public final class KillAura extends Check implements PacketReceiveListener {
             }
 
             Reach.ResultType result = reach.combatGeometry(target, geometry);
-            if (result == Reach.ResultType.REACH) {
+            if (result == Reach.ResultType.REACH || result == Reach.ResultType.UNKNOWN) {
                 priorBearing = null;
                 continue;
             }
@@ -156,8 +160,9 @@ public final class KillAura extends Check implements PacketReceiveListener {
 
             boolean hit = result == Reach.ResultType.NONE;
             double separation = priorBearing == null ? 0 : angle(priorBearing, bearing);
-            boolean snap = CombatEvidence.snapCandidate(hit, turn, angle(currentLook, bearing));
-            awaitingNextLook.add(new Resolved(attack, result, separation, snap, previousLook, turn, ping, protocol));
+            double aimError = angle(currentLook, bearing);
+            boolean snap = CombatEvidence.snapCandidate(hit, turn, aimError);
+            awaitingNextLook.add(new Resolved(attack, result, separation, snap, previousLook, turn, ping, protocol, motion, aimError));
             priorBearing = hit ? bearing : null;
         }
     }
@@ -182,6 +187,10 @@ public final class KillAura extends Check implements PacketReceiveListener {
         }
         Sample previous = detection.previous;
         Sample next = detection.add(observation, mask);
+        if (next != null && next.motion() != null) {
+            latestRotation = new RotationReport(next.motion(), next.averagePing(), next.attacksWith(CombatWindow.AIM),
+                    next.attacksWith(CombatWindow.HITBOX), next.attacksWith(CombatWindow.SWITCH), now);
+        }
         if (next == null || previous == null || !detection.connected) return;
         int previousGroups = current.groups(previous);
         int currentGroups = current.groups(next);
@@ -190,6 +199,11 @@ public final class KillAura extends Check implements PacketReceiveListener {
                 + ", Hitboxes=" + (previous.attacksWith(CombatWindow.HITBOX) + next.attacksWith(CombatWindow.HITBOX))
                 + ", TargetSwitch=" + (previous.attacksWith(CombatWindow.SWITCH) + next.attacksWith(CombatWindow.SWITCH))
                 + " / " + (CombatWindow.SIZE * 2) + " attacks";
+        if (next.motion() != null) {
+            var motion = next.motion();
+            evidence += String.format(java.util.Locale.ROOT, ", aim-error=%.2f°, turn-speed=%.0f°/s, ping=%dms",
+                    motion.aimError(), motion.speed(), next.averagePing());
+        }
         if (flag(evidence)) {
             hasFlagged = true;
             lastFlag = now;
@@ -197,10 +211,19 @@ public final class KillAura extends Check implements PacketReceiveListener {
         }
     }
 
+    public RotationReport recentRotation() {
+        RotationReport report = latestRotation;
+        return report != null && System.nanoTime() - report.observedAt <= COOLDOWN ? report : null;
+    }
+
+    public record RotationReport(RotationTelemetry.Summary motion, int ping, int aim, int hitbox,
+                                 int switching, long observedAt) {}
+
     private void reset() {
         reliableTick = false;
         overflowed = false;
         previousLook = null;
+        rotation.reset();
         attacks.clear();
         awaitingNextLook.clear();
         detection.clear();
@@ -215,7 +238,7 @@ public final class KillAura extends Check implements PacketReceiveListener {
                           CombatTraining.Recording recording, boolean detecting) {}
 
     private record Resolved(Attack attack, Reach.ResultType geometry, double separation, boolean snap,
-                            Vector3dm before, double turn, int ping, int protocol) {}
+                            Vector3dm before, double turn, int ping, int protocol, RotationTelemetry.Update motion, double aimError) {}
 
     private static final class Lane {
         private final CombatWindow window = new CombatWindow();
@@ -225,7 +248,8 @@ public final class KillAura extends Check implements PacketReceiveListener {
 
         private Sample add(Resolved observation, int mask) {
             long time = observation.attack.time;
-            Sample sample = window.add(time, mask, observation.ping, observation.turn, observation.protocol);
+            Sample sample = window.add(time, mask, observation.ping, observation.turn, observation.protocol,
+                    observation.motion, observation.aimError);
             if (sample != null) {
                 connected = previous != null && time - previousEnd <= CombatWindow.MAX_DURATION
                         && previous.protocol() == sample.protocol();

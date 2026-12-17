@@ -210,8 +210,7 @@ public class Reach extends Check implements PacketReceiveListener {
     }
 
     ResultType combatGeometry(PacketEntity target, InteractionData attack) {
-        return checkReach(target, attack.x, attack.y, attack.z, attack.hasAttackRange,
-                attack.maxReach, attack.hitboxMargin, attack.attackRangeMovement, false, false, null, null).type();
+        return geometry(target, attack, false, null).type();
     }
 
     // This method finds the most optimal point at which the user should be aiming at
@@ -359,7 +358,11 @@ public class Reach extends Check implements PacketReceiveListener {
                 }
 
                 if (intercept != null) {
-                    minDistance = Math.min(eyePos.distance(intercept), minDistance);
+                    double hitDistance = eyePos.distance(intercept);
+                    minDistance = Math.min(hitDistance, minDistance);
+                    if (paths != null && CombatGeometry.isInReach(hitDistance, maxReach)) {
+                        paths.add(new AttackRay(eyePos, intercept));
+                    }
                 }
             }
         }

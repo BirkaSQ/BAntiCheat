@@ -48,3 +48,12 @@ menu:
     select: 'minecraft:ui.stonecutter.select_recipe'
     back: 'minecraft:ui.stonecutter.take_result'
     deny: 'minecraft:entity.villager.no'
+
+rotation:
+  title: "\n &#FFC900❖ &fПоследнее боевое окно"
+  details: |-
+     &#FFCF00&l▍&r &fAim &#FFCF00{aim} &7| &fHitboxes &#FFCF00{hitbox} &7| &fSwitch &#FFCF00{switch}
+     &#FFCF00&l▍&r &fСкорость &#FFCF00{speed}°/с &7| &fУскорение &#FFCF00{acceleration}°/с²
+     &#FFCF00&l▍&r &fРывок &#FFCF00{jerk}°/с³ &7| &fОшибка наведения &#FFCF00{error}°
+     &#FFCF00&l▍&r &fПинг &#FFCF00{ping} мс
+  normalized: "\n &#FFCF00&l▍&r &fОценка поворота в шагах мыши &#FFCF00{steps}"
