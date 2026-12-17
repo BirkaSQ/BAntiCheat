@@ -1,0 +1,9 @@
+package ru.BirkaSQ.command;
+
+import ru.BirkaSQ.platform.api.manager.cloud.CloudPlatformCommandArguments;
+import ru.BirkaSQ.platform.api.sender.Sender;
+import org.incendo.cloud.CommandManager;
+
+public interface BuildableCommand {
+    void register(CommandManager<Sender> manager, CloudPlatformCommandArguments arguments);
+}
